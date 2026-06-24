@@ -96,5 +96,6 @@ This project demonstrates practical implementation of:
 * Healthcare Optimization
 
 ## Author
+Mahnoor Sohail
 
 Developed as a Data Structures and Algorithms project to demonstrate real-world applications of DSA concepts in healthcare resource management.
