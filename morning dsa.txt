@@ -1,0 +1,785 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <pthread.h>
+
+#define MAX_HOSPITALS 5
+#define MAX_PATIENTS 100  
+#define MAX_NAME 50
+#define TIME_TICK_INTERVAL 10
+#define INFINITY 99999
+
+struct PerformanceMetrics {
+    int total_patients_processed;
+    int emergency_bypass_count;
+    int patient_transfers;
+};
+
+struct Hospital {
+    int id;
+    char name[MAX_NAME];
+    int icu_beds;
+    int max_icu_beds;  
+    int ventilators;
+    int doctors;
+    struct Patient* patient_list;
+};
+
+struct Patient {
+    int id;
+    char name[MAX_NAME];
+    int severity;
+    int waiting_time;
+    int assigned_hospital;
+    int escalation_level;
+    struct Patient* next;
+};
+
+struct HistoryNode {
+    int patient_id;
+    char patient_name[MAX_NAME];
+    int severity;
+    int wait_time;
+    struct HistoryNode* left;
+    struct HistoryNode* right;
+};
+
+struct Graph {
+    int adjMatrix[MAX_HOSPITALS][MAX_HOSPITALS];
+    int numHospitals;
+};
+
+struct Hospital hospitals[MAX_HOSPITALS];
+int hospital_count = 0;
+struct Patient* patient_queue[MAX_PATIENTS];
+int queue_front = -1, queue_rear = -1;
+int patient_counter = 1;
+int total_wait_time = 0;
+int patients_served = 0;
+struct HistoryNode* history_root = NULL;
+struct Graph hospital_graph;
+int global_time_tick = 0;
+int system_active = 1;
+struct PerformanceMetrics metrics;
+pthread_mutex_t queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t hospital_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+void init_queue() { queue_front = -1; queue_rear = -1; }
+
+int is_queue_empty() { return queue_front == -1; }
+
+void add_to_queue(struct Patient* p) {
+    if (queue_rear == MAX_PATIENTS - 1) { 
+        printf("Queue full!\n"); 
+        return; 
+    }
+    if (queue_front == -1) queue_front = 0;
+    queue_rear++;
+    patient_queue[queue_rear] = p;
+    printf("[OK] %s added to queue\n", p->name);
+}
+
+struct Patient* remove_from_queue() {
+    if (is_queue_empty()) return NULL;
+    struct Patient* p = patient_queue[queue_front];
+    if (queue_front == queue_rear) {
+        queue_front = -1;
+        queue_rear = -1;
+    } else {
+        queue_front++;
+    }
+    return p;
+}
+
+void sort_patient_queue() {
+    if (queue_front == -1) return;
+    
+    int count = queue_rear - queue_front + 1;
+    struct Patient* temp[MAX_PATIENTS];
+    
+    for (int i = 0; i < count; i++) {
+        temp[i] = patient_queue[queue_front + i];
+    }
+
+    for (int i = 0; i < count - 1; i++) {
+        for (int j = 0; j < count - i - 1; j++) {
+            if (temp[j]->severity < temp[j+1]->severity ||(temp[j]->severity == temp[j+1]->severity && temp[j]->waiting_time < temp[j+1]->waiting_time)) {
+                struct Patient* swap = temp[j];
+                temp[j] = temp[j+1];
+                temp[j+1] = swap;
+            }
+        }
+    }
+    
+    for (int i = 0; i < count; i++) {
+        patient_queue[queue_front + i] = temp[i];
+    }
+}
+
+struct HistoryNode* create_history_node(int id, char* name, int severity, int wait_time) {
+    struct HistoryNode* node = (struct HistoryNode*)malloc(sizeof(struct HistoryNode));
+    if (node == NULL) return NULL;
+    node->patient_id = id;
+    strcpy(node->patient_name, name);
+    node->severity = severity;
+    node->wait_time = wait_time;
+    node->left = NULL;
+    node->right = NULL;
+    return node;
+}
+
+struct HistoryNode* insert_history(struct HistoryNode* root, int id, char* name, int severity, int wait_time) {
+    if (root == NULL) {
+        return create_history_node(id, name, severity, wait_time);
+    }
+    if (id < root->patient_id) {
+        root->left = insert_history(root->left, id, name, severity, wait_time);
+    } else if (id > root->patient_id) {
+        root->right = insert_history(root->right, id, name, severity, wait_time);
+    }
+    return root;
+}
+
+void inorder_traversal(struct HistoryNode* root) {
+    if (root != NULL) {
+        inorder_traversal(root->left);
+        printf("  ID:%d | %-12s | Severity:%d | Wait:%d min\n", 
+               root->patient_id, root->patient_name, root->severity, root->wait_time);
+        inorder_traversal(root->right);
+    }
+}
+
+void init_graph(struct Graph* g, int n) {
+    g->numHospitals = n;
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            g->adjMatrix[i][j] = 0;
+        }
+    }
+}
+
+void add_edge(struct Graph* g, int from, int to, int weight) {
+    g->adjMatrix[from][to] = weight;
+    g->adjMatrix[to][from] = weight;
+}
+
+
+int dijkstra_best_hospital(int severity) {
+    int dist[MAX_HOSPITALS];
+    int visited[MAX_HOSPITALS];
+    int i, j, u, v;
+    int min_dist;
+    
+    for (i = 0; i < hospital_count; i++) {
+        dist[i] = INFINITY;
+        visited[i] = 0;
+    }
+    
+    dist[0] = 0;
+    
+    for (i = 0; i < hospital_count - 1; i++) {
+        min_dist = INFINITY;
+        u = -1;
+        for (j = 0; j < hospital_count; j++) {
+            if (!visited[j] && dist[j] < min_dist) {
+                min_dist = dist[j];
+                u = j;
+            }
+        }
+        
+        if (u == -1) break;
+        visited[u] = 1;
+        
+        for (v = 0; v < hospital_count; v++) {
+            if (hospital_graph.adjMatrix[u][v] > 0 && !visited[v]) {
+                if (dist[u] + hospital_graph.adjMatrix[u][v] < dist[v]) {
+                    dist[v] = dist[u] + hospital_graph.adjMatrix[u][v];
+                }
+            }
+        }
+    }
+    
+    int best_hospital = -1;
+    int best_distance = INFINITY;
+    int max_beds = -1;
+    
+    for (i = 1; i < hospital_count; i++) {
+        
+        if (hospitals[i].icu_beds <= 0 || hospitals[i].doctors <= 0) continue;
+        if (severity >= 4 && hospitals[i].ventilators <= 0) continue;
+        
+        int available_beds = hospitals[i].icu_beds;
+        
+        if (best_hospital == -1) {
+            best_hospital = i;
+            best_distance = dist[i];
+            max_beds = available_beds;
+        } else if (available_beds > max_beds + 2) {
+            best_hospital = i;
+            best_distance = dist[i];
+            max_beds = available_beds;
+        } else if (abs(available_beds - max_beds) <= 2) {
+            if (dist[i] < best_distance) {
+                best_distance = dist[i];
+                best_hospital = i;
+                max_beds = available_beds;
+            } else if (dist[i] == best_distance && available_beds > max_beds) {
+                best_hospital = i;
+                max_beds = available_beds;
+            }
+        }
+    }
+    
+    if (best_hospital != -1) {
+        printf("[DIJKSTRA] Selected %s (Distance: %d min, Available beds: %d)\n", 
+               hospitals[best_hospital].name, best_distance, hospitals[best_hospital].icu_beds);
+    }
+    
+    return best_hospital;
+}
+
+void add_hospital(int id, char* name, int beds, int vents, int docs) {
+    hospitals[hospital_count].id = id;
+    strcpy(hospitals[hospital_count].name, name);
+    hospitals[hospital_count].icu_beds = beds;
+    hospitals[hospital_count].max_icu_beds = beds; 
+    hospitals[hospital_count].ventilators = vents;
+    hospitals[hospital_count].doctors = docs;
+    hospitals[hospital_count].patient_list = NULL;
+    hospital_count++;
+}
+
+void add_patient_to_hospital(struct Hospital* h, struct Patient* p) {
+    p->next = h->patient_list;
+    h->patient_list = p;
+    h->icu_beds--;
+    if (p->severity >= 4) h->ventilators--;
+    h->doctors--;
+    p->assigned_hospital = h->id;
+    history_root = insert_history(history_root, p->id, p->name, p->severity, p->waiting_time);
+}
+
+void remove_patient_from_hospital(struct Hospital* h, int patient_id) {
+    struct Patient *temp = h->patient_list;
+    struct Patient *prev = NULL;
+
+    while (temp != NULL && temp->id != patient_id) {
+        prev = temp;
+        temp = temp->next;
+    }
+
+    if (temp == NULL) {
+        printf("Patient not found\n");
+        return;
+    }
+
+    if (prev == NULL) {
+        h->patient_list = temp->next;
+    } else {
+        prev->next = temp->next;
+    }
+
+    h->icu_beds++;
+    h->doctors++;
+
+    if (temp->severity >= 4) {
+        h->ventilators++;
+    }
+
+    printf("[OK] %s (ID:%d) discharged\n", temp->name, temp->id);
+
+    free(temp);
+}
+
+void init_metrics() {
+    metrics.total_patients_processed = 0;
+    metrics.emergency_bypass_count = 0;
+    metrics.patient_transfers = 0;
+}
+
+float calculate_fairness_index() {
+    float sum = 0, sum_sq = 0;
+    int valid = 0;
+    
+    for (int i = 1; i < hospital_count; i++) {
+        if (hospitals[i].max_icu_beds == 0) continue;
+        
+        float utilization = (float)(hospitals[i].max_icu_beds - hospitals[i].icu_beds) / hospitals[i].max_icu_beds;
+        if (utilization > 0) {
+            sum += utilization;
+            sum_sq += utilization * utilization;
+            valid++;
+        }
+    }
+    
+    if (valid == 0) return 1.0;
+    return (sum * sum) / (valid * sum_sq);
+}
+
+void update_patient_deterioration() {
+    pthread_mutex_lock(&queue_mutex);
+    
+    for (int i = queue_front; i <= queue_rear; i++) {
+        if (patient_queue[i] != NULL) {
+            patient_queue[i]->waiting_time++;
+            
+            if (patient_queue[i]->waiting_time % 6 == 0 && patient_queue[i]->severity < 5) {
+                patient_queue[i]->severity++;
+                patient_queue[i]->escalation_level++;
+            }
+        }
+    }
+    
+    pthread_mutex_unlock(&queue_mutex);
+}
+
+void replenish_resources() {
+    pthread_mutex_lock(&hospital_mutex);
+    
+    for (int i = 0; i < hospital_count; i++) {
+        if (hospitals[i].icu_beds < hospitals[i].max_icu_beds) hospitals[i].icu_beds++;
+        if (hospitals[i].ventilators < 6) hospitals[i].ventilators++;
+        if (hospitals[i].doctors < 10) hospitals[i].doctors++;
+    }
+    
+    pthread_mutex_unlock(&hospital_mutex);
+}
+
+void transfer_patient(int patient_id, int from, int to) {
+    pthread_mutex_lock(&hospital_mutex);
+    
+    struct Patient* temp = hospitals[from].patient_list;
+    struct Patient* previous = NULL;
+    
+    while (temp != NULL && temp->id != patient_id) {
+        previous = temp;
+        temp = temp->next;
+    }
+    
+    if (temp == NULL) {
+        printf("Patient not found\n");
+        pthread_mutex_unlock(&hospital_mutex);
+        return;
+    }
+    
+    if (hospitals[to].icu_beds <= 0) {
+        printf("Destination hospital is full\n");
+        pthread_mutex_unlock(&hospital_mutex);
+        return;
+    }
+    
+    if (previous == NULL) {
+        hospitals[from].patient_list = temp->next;
+    } else {
+        previous->next = temp->next;
+    }
+    
+    hospitals[from].icu_beds++;
+    if (temp->severity >= 4) hospitals[from].ventilators++;
+    hospitals[from].doctors++;
+    
+    temp->next = hospitals[to].patient_list;
+    hospitals[to].patient_list = temp;
+    hospitals[to].icu_beds--;
+    if (temp->severity >= 4) hospitals[to].ventilators--;
+    hospitals[to].doctors--;
+    temp->assigned_hospital = to;
+    
+    metrics.patient_transfers++;
+    printf("[TRANSFER] Patient %s moved from %s to %s\n", temp->name, hospitals[from].name, hospitals[to].name);
+    
+    pthread_mutex_unlock(&hospital_mutex);
+}
+
+void auto_load_balancing() {
+    float utils[MAX_HOSPITALS];
+    float avg = 0;
+    
+    for (int i = 0; i < hospital_count; i++) {
+        utils[i] = (float)(hospitals[i].max_icu_beds - hospitals[i].icu_beds) / hospitals[i].max_icu_beds;
+        avg += utils[i];
+    }
+    avg /= hospital_count;
+    
+    for (int i = 0; i < hospital_count && metrics.patient_transfers < 5; i++) {
+        if (utils[i] > avg + 0.2 && hospitals[i].patient_list != NULL) {
+            for (int j = 0; j < hospital_count; j++) {
+                if (utils[j] < avg - 0.2 && hospitals[j].icu_beds > 2) {
+                    transfer_patient(hospitals[i].patient_list->id, i, j);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void show_hospital_status() {
+    printf("\n========== HOSPITAL STATUS ==========\n\n");
+    
+    for (int i = 0; i < hospital_count; i++) {
+        printf("[%d] %s\n", hospitals[i].id, hospitals[i].name);
+        printf("     ICU Beds: %d/%d\n", hospitals[i].icu_beds, hospitals[i].max_icu_beds);
+        printf("     Ventilators: %d/6\n", hospitals[i].ventilators);
+        printf("     Doctors: %d/10\n", hospitals[i].doctors);
+        printf("     Admitted Patients:\n");
+        
+        struct Patient* current = hospitals[i].patient_list;
+        if (current == NULL) {
+            printf("       - None\n");
+        } else {
+            while (current != NULL) {
+                printf("       - %s (ID:%d, Severity:%d)\n", current->name, current->id, current->severity);
+                current = current->next;
+            }
+        }
+        printf("\n");
+    }
+}
+
+void show_waiting_queue() {
+    if (is_queue_empty()) {
+        printf("\nWaiting Queue: EMPTY\n");
+    } else {
+        printf("\n========== WAITING QUEUE ==========\n");
+        printf("Total Patients: %d\n\n", queue_rear - queue_front + 1);
+        
+        for (int i = queue_front; i <= queue_rear; i++) {
+            struct Patient* p = patient_queue[i];
+            printf("%d. %s (ID:%d) - Severity:%d - Waited:%d min\n",  i - queue_front + 1, p->name, p->id, p->severity, p->waiting_time);
+        }
+    }
+}
+
+void show_patient_history() {
+    printf("\n========== PATIENT HISTORY (BST by ID) ==========\n");
+    
+    if (history_root == NULL) {
+        printf("No history available\n");
+    } else {
+        inorder_traversal(history_root);
+    }
+}
+
+
+void show_performance() {
+    printf("\n========== PERFORMANCE METRICS ==========\n");
+    
+    if (patients_served == 0) {
+        printf("No patients served yet.\n");
+    } else {
+        float avg_wait = (float)total_wait_time / patients_served;
+        float fairness = calculate_fairness_index();
+        
+        printf("\nCORE STATISTICS:\n");
+        printf("  Patients Served: %d\n", patients_served);
+        printf("  Total Wait Time: %d minutes\n", total_wait_time);
+        printf("  Average Wait Time: %.1f minutes\n", avg_wait);
+        printf("  Fairness Index: %.3f (1.0 = perfect)\n", fairness);
+        
+        printf("\nEVENT COUNTERS:\n");
+        printf("  Emergency Bypasses: %d\n", metrics.emergency_bypass_count);
+        printf("  Patient Transfers: %d\n", metrics.patient_transfers);
+        
+        printf("\nHOSPITAL LOAD:\n");
+        for (int i = 1; i < hospital_count; i++) {
+            int beds_used = hospitals[i].max_icu_beds - hospitals[i].icu_beds;
+            float util = ((float)beds_used / hospitals[i].max_icu_beds) * 100;
+            printf("  %s: %.1f%% occupied (%d/%d beds)\n", hospitals[i].name, util, beds_used, hospitals[i].max_icu_beds);
+        }
+        
+        printf("\nEFFICIENCY RATING: %s\n", avg_wait < 5 ? "EXCELLENT" : (avg_wait < 10 ? "GOOD" : "NEEDS IMPROVEMENT"));
+    }
+}
+
+void show_graph_view() {
+    printf("\n========== HOSPITAL NETWORK GRAPH ==========\n");
+    printf("\nTravel Time Matrix (minutes):\n\n");
+    
+    int max_name_len = 0;
+    for (int i = 0; i < hospital_count; i++) {
+        int len = strlen(hospitals[i].name);
+        if (len > max_name_len) max_name_len = len;
+    }
+    max_name_len += 2;
+    
+    printf("%-*s", max_name_len, "");
+    for (int i = 0; i < hospital_count; i++) {
+        printf("%-12s", hospitals[i].name);
+    }
+    printf("\n");
+    
+    printf("%-*s", max_name_len, "");
+    for (int i = 0; i < hospital_count; i++) {
+        printf("%-12s", "------------");
+    }
+    printf("\n");
+    
+    for (int i = 0; i < hospital_count; i++) {
+        printf("%-*s", max_name_len, hospitals[i].name);
+        for (int j = 0; j < hospital_count; j++) {
+            if (i == j) {
+                printf("%-12d", 0);
+            } else if (hospital_graph.adjMatrix[i][j] > 0) {
+                printf("%-12d", hospital_graph.adjMatrix[i][j]);
+            } else {
+                printf("%-12s", "-");
+            }
+        }
+        printf("\n");
+    }
+    
+    printf("\nHospital Connections:\n");
+    for (int i = 0; i < hospital_count; i++) {
+        for (int j = i + 1; j < hospital_count; j++) {
+            if (hospital_graph.adjMatrix[i][j] > 0) {
+                printf("  %s <--> %s : %d minutes\n",  hospitals[i].name, hospitals[j].name, hospital_graph.adjMatrix[i][j]);
+            }
+        }
+    }
+}
+
+void add_new_patient() {
+    struct Patient* new_patient = (struct Patient*)malloc(sizeof(struct Patient));
+    if (new_patient == NULL) {
+        printf("Memory allocation failed!\n");
+        return;
+    }
+    
+    new_patient->id = patient_counter++;
+    new_patient->waiting_time = 0;
+    new_patient->assigned_hospital = -1;
+    new_patient->next = NULL;
+    new_patient->escalation_level = 0;
+    
+    printf("\n--- NEW PATIENT ---\n");
+    printf("Name: ");
+    scanf("%s", new_patient->name);
+    printf("Severity (1=Low,2=Moderate,3=Urgent,4=Severe,5=Critical): ");
+    scanf("%d", &new_patient->severity);
+    
+    if (new_patient->severity < 1 || new_patient->severity > 5) {
+        printf("Invalid severity! Setting to 2.\n");
+        new_patient->severity = 2;
+    }
+    
+    add_to_queue(new_patient);
+    sort_patient_queue();
+}
+
+void allocate_patient() {
+    update_patient_deterioration();
+    
+    if (is_queue_empty()) {
+        printf("\nNo patients waiting!\n");
+        return;
+    }
+    
+    pthread_mutex_lock(&queue_mutex);
+    struct Patient* current = remove_from_queue();
+    pthread_mutex_unlock(&queue_mutex);
+    
+    if (current == NULL) return;
+    
+    printf("\n--- PROCESSING PATIENT ---\n");
+    printf("Patient: %s (Severity: %d)\n", current->name, current->severity);
+    
+    int hospital_id = dijkstra_best_hospital(current->severity);
+    
+    if (hospital_id == -1) {
+        printf("No hospital available! Running load balancing...\n");
+        auto_load_balancing();
+        hospital_id = dijkstra_best_hospital(current->severity);
+        
+        if (hospital_id == -1) {
+            printf("System overwhelmed! Patient returned to queue.\n");
+            add_to_queue(current);
+            sort_patient_queue();
+            return;
+        }
+    }
+    
+    int wait = rand() % 10 + 1;
+    current->waiting_time = wait;
+    total_wait_time += wait;
+    patients_served++;
+    metrics.total_patients_processed++;
+    
+    pthread_mutex_lock(&hospital_mutex);
+    add_patient_to_hospital(&hospitals[hospital_id], current);
+    pthread_mutex_unlock(&hospital_mutex);
+    
+    printf("[ALLOCATED] to %s\n", hospitals[hospital_id].name);
+    printf("Waiting time: %d minutes\n", wait);
+    
+    if (current->escalation_level > 0) {
+        printf("Condition escalated %d times while waiting\n", current->escalation_level);
+    }
+}
+
+void simulate_emergency() {
+    printf("\n=== EMERGENCY SURGE ===\n");
+    printf("Adding 3 critical patients...\n");
+    
+    for (int i = 0; i < 3; i++) {
+        struct Patient* emergency = (struct Patient*)malloc(sizeof(struct Patient));
+        emergency->id = patient_counter++;
+        emergency->waiting_time = 0;
+        emergency->assigned_hospital = -1;
+        emergency->next = NULL;
+        emergency->severity = 5;
+        emergency->escalation_level = 0;
+        sprintf(emergency->name, "Emergency_%d", emergency->id);
+        
+        pthread_mutex_lock(&queue_mutex);
+        add_to_queue(emergency);
+        pthread_mutex_unlock(&queue_mutex);
+        
+        metrics.emergency_bypass_count++;
+    }
+    
+    sort_patient_queue();
+    printf("[OK] 3 CRITICAL patients added to front of queue!\n");
+}
+
+void discharge_patient() {
+    printf("\n--- DISCHARGE PATIENT ---\n");
+    show_hospital_status();
+    
+    int hospital_id, patient_id;
+    printf("\nEnter hospital ID: ");
+    scanf("%d", &hospital_id);
+    printf("Enter patient ID: ");
+    scanf("%d", &patient_id);
+    
+    if (hospital_id < 0 || hospital_id >= hospital_count) {
+        printf("Invalid hospital ID!\n");
+        return;
+    }
+    
+    remove_patient_from_hospital(&hospitals[hospital_id], patient_id);
+}
+
+void* background_simulation(void* arg) {
+    int last_balance = 0;
+    int last_replenish = 0;
+    
+    while (system_active) {
+        sleep(TIME_TICK_INTERVAL);
+        global_time_tick++;
+        
+        update_patient_deterioration();
+        sort_patient_queue();
+        
+        if (global_time_tick - last_balance >= 5) {
+            auto_load_balancing();
+            last_balance = global_time_tick;
+        }
+        
+        if (global_time_tick - last_replenish >= 10) {
+            replenish_resources();
+            last_replenish = global_time_tick;
+        }
+    }
+    return NULL;
+}
+
+int main() {
+    srand(time(NULL));
+    init_metrics();
+
+    add_hospital(0, "Central Dispatch (Admin Only)", 0, 0, 0);
+    add_hospital(1, "Rawalpindi International Hospital", 10, 5, 8);
+    add_hospital(2, "City Medical Center", 8, 4, 6);
+    add_hospital(3, "Holy Family Hospital", 2, 6, 10);
+    add_hospital(4, "Benazir Bhutto Hospital", 5, 8, 12);
+    
+    init_queue();
+    init_graph(&hospital_graph, hospital_count);
+    
+    add_edge(&hospital_graph, 0, 1, 10);
+    add_edge(&hospital_graph, 0, 2, 20);
+    add_edge(&hospital_graph, 0, 3, 25);
+    add_edge(&hospital_graph, 0, 4, 15);
+    add_edge(&hospital_graph, 1, 2, 15);
+    add_edge(&hospital_graph, 1, 3, 18);
+    add_edge(&hospital_graph, 1, 4, 12);
+    add_edge(&hospital_graph, 2, 3, 18);
+    add_edge(&hospital_graph, 2, 4, 22);
+    add_edge(&hospital_graph, 3, 4, 12);
+    
+    pthread_t bg_thread;
+    pthread_create(&bg_thread, NULL, background_simulation, NULL);
+    
+    int choice;
+    do {
+        printf("\n========== MAIN MENU ==========\n");
+        printf("1.  Add New Patient\n");
+        printf("2.  Process Next Patient (Dijkstra)\n");
+        printf("3.  Emergency Surge (Critical)\n");
+        printf("4.  View Hospital Status\n");
+        printf("5.  View Waiting Queue\n");
+        printf("6.  Discharge Patient\n");
+        printf("7.  View Performance Metrics\n");
+        printf("8.  View Patient History (BST)\n");
+        printf("9.  View Hospital Network (Graph)\n");
+        printf("10. Force Load Balancing\n");
+        printf("11. System Status\n");
+        printf("12. Exit\n");
+        printf("\nChoice: ");
+        scanf("%d", &choice);
+        
+        switch(choice) {
+            case 1: 
+                add_new_patient(); 
+                break;
+            case 2: 
+                allocate_patient(); 
+                break;
+            case 3: 
+                simulate_emergency(); 
+                break;
+            case 4: 
+                show_hospital_status(); 
+                break;
+            case 5: 
+                show_waiting_queue(); 
+                break;
+            case 6: 
+                discharge_patient(); 
+                break;
+            case 7: 
+                show_performance(); 
+                break;
+            case 8: 
+                show_patient_history(); 
+                break;
+            case 9: 
+                show_graph_view(); 
+                break;
+            case 10: 
+                auto_load_balancing(); 
+                printf("Load balancing complete\n"); 
+                break;
+            case 11:
+                printf("\n========== SYSTEM STATUS ==========\n");
+                printf("Simulation Time: %d hours\n", global_time_tick);
+                printf("Queue Length: %d patients\n", (queue_rear - queue_front + 1));
+                printf("Patients Served: %d\n", patients_served);
+                printf("Patient Transfers: %d\n", metrics.patient_transfers);
+                printf("Fairness Index: %.3f\n", calculate_fairness_index());
+                break;
+            case 12:
+                printf("\nShutting down system...\n");
+                system_active = 0;
+                pthread_join(bg_thread, NULL);
+                printf("Shutdown complete!\n");
+                return 0;
+            default:
+                printf("Invalid choice! Please enter 1-12\n");
+        }
+    } while (choice != 12);
+    
+    return 0;
+}
